@@ -1,0 +1,137 @@
+{{- $kubelet := .Values.node.kubeletDir -}}
+{{- $pluginDir := printf "%s/plugins/csi.kubevirt.io" $kubelet -}}
+{{- $sidecarSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rumpty-csi-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rumpty-csi-tenant.labels" . | nindent 4 }}
+    app.kubernetes.io/name: rumpty-csi-node
+spec:
+  revisionHistoryLimit: 3
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rumpty-csi-node
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rumpty-csi-node
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: rumpty-csi-node
+      enableServiceLinks: false
+      priorityClassName: {{ .Values.node.priorityClassName }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: csi-driver
+          image: {{ include "rumpty-csi-tenant.image" .Values.image.driver }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --endpoint=unix:///csi/csi.sock
+            - --node-name=$(KUBE_NODE_NAME)
+            - --run-node-service=true
+            - --run-controller-service=false
+            - --v={{ .Values.logLevel }}
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+          ports:
+            - name: healthz
+              containerPort: 10300
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.node.resources.driver | nindent 12 }}
+          volumeMounts:
+            - name: kubelet-dir
+              mountPath: {{ $kubelet }}
+              mountPropagation: Bidirectional
+            - name: plugin-dir
+              mountPath: /csi
+            - name: device-dir
+              mountPath: /dev
+            - name: udev
+              mountPath: /run/udev
+        - name: node-driver-registrar
+          image: {{ include "rumpty-csi-tenant.image" .Values.image.registrar }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ $pluginDir }}/csi.sock
+            - --v={{ .Values.logLevel }}
+          securityContext:
+            {{- toYaml $sidecarSecurity | nindent 12 }}
+          resources:
+            {{- toYaml .Values.node.resources.sidecar | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+        - name: liveness-probe
+          image: {{ include "rumpty-csi-tenant.image" .Values.image.livenessProbe }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --probe-timeout=3s
+            - --health-port=10300
+          securityContext:
+            {{- toYaml $sidecarSecurity | nindent 12 }}
+          resources:
+            {{- toYaml .Values.node.resources.sidecar | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+      volumes:
+        - name: kubelet-dir
+          hostPath:
+            path: {{ $kubelet }}
+            type: Directory
+        - name: plugin-dir
+          hostPath:
+            path: {{ $pluginDir }}/
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: {{ $kubelet }}/plugins_registry/
+            type: Directory
+        - name: device-dir
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: udev
+          hostPath:
+            path: /run/udev
+            type: DirectoryOrCreate

@@ -1,0 +1,92 @@
+# Values for one tenant cluster. Install one release per cluster, in the
+# infrastructure-cluster namespace that holds the cluster's VMs.
+
+# UID of the tenant cluster. Required. It becomes the ownership label
+# csi.rumptycloud.com/cluster-uid on every DataVolume the driver creates.
+# The key is separate from rumptycloud.com/cluster-uid, which the
+# provisioner also puts on the cluster's root disks. Never change it on an installed
+# cluster: the driver would stop recognising every existing volume.
+clusterUID: ""
+
+# The tenant API server, reached on the cluster's control-plane VMs (any
+# virt-launcher pod with this cluster's rumptycloud.com/cluster-uid and
+# rumptycloud.com/cluster-role=control-plane, so HA and replaced
+# control planes keep working).
+tenantAPI:
+  port: 6443
+
+# Name prefix for DataVolumes, passed to both the driver and the
+# provisioner. Never change it on an installed cluster.
+volumePrefix: pvc
+
+# Required: the infrastructure StorageClasses tenants may provision on,
+# for example [<infra-storage-class>]. Each needs a CDI StorageProfile that
+# offers ReadWriteOnce Filesystem. Anything else in a tenant StorageClass's
+# infraStorageClassName is refused.
+allowedInfraStorageClasses: []
+
+tenantKubeconfig:
+  # Secret in the release namespace with a kubeconfig for the tenant
+  # cluster. Managed outside this chart (the provisioner issues and
+  # rotates it). Defaults to csi-<clusterUID>-tenant-kubeconfig so several
+  # clusters can share an infrastructure namespace.
+  secretName: ""
+  key: kubeconfig
+  # Bump to roll the controller after the Secret changes. The sidecars do
+  # not reload a kubeconfig.
+  revision: ""
+
+# Namespace in the tenant cluster where the sidecars keep their
+# leader-election leases. Must match the tenant chart's namespace.
+tenantNamespace: rumpty-csi
+
+platformAPI:
+  # Endpoint addresses (CIDRs) of the platform kube-apiserver. Required
+  # when networkPolicy.enabled is true.
+  cidrs: []
+  port: 6443
+
+networkPolicy:
+  enabled: true
+
+replicas: 1
+
+image:
+  driver:
+    repository: ghcr.io/cloverworks-hq/rumpty-csi/kubevirt-csi-driver
+    tag: ff2cb201564da9009f806d801668988f2e3d8df8-p0004ab97c21a
+    digest: ""
+  provisioner:
+    repository: registry.k8s.io/sig-storage/csi-provisioner
+    tag: v6.0.2
+    digest: sha256:80f0225e1b2beeade5734fef6b10ab459e02ac3816570660651b45bd50f178bf
+  attacher:
+    repository: registry.k8s.io/sig-storage/csi-attacher
+    tag: v4.10.0
+    digest: sha256:be59d0556508d3dd419cc34c53062f170a28902ef36e832b947c7796458a083d
+  resizer:
+    repository: registry.k8s.io/sig-storage/csi-resizer
+    tag: v1.13.1
+    digest: sha256:2a0b297cc7c4cd376ac7413df339ff2fdaa1ec9d099aed92b5ea1f031ef7f639
+  livenessProbe:
+    repository: registry.k8s.io/sig-storage/livenessprobe
+    tag: v2.17.0
+    digest: sha256:9b75b9ade162136291d5e8f13a1dfc3dec71ee61419b1bfc112e0796ff8a6aa9
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+logLevel: 3
+
+resources:
+  driver:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+  sidecar:
+    requests: {cpu: 10m, memory: 24Mi}
+    limits: {memory: 96Mi}
+
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}

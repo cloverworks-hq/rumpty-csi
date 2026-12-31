@@ -1,0 +1,15 @@
+apiVersion: v2
+name: rumpty-csi-tenant
+description: >-
+  Tenant-side half of the RumptyCloud volume driver: CSIDriver, node
+  DaemonSet, the rumpty-ssd StorageClass and the RBAC the platform-side
+  controller uses in this cluster.
+type: application
+version: 0.1.0
+appVersion: "ff2cb201564da9009f806d801668988f2e3d8df8"
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/cloverworks-hq/rumpty-csi
+sources:
+  - https://github.com/cloverworks-hq/rumpty-csi
+annotations:
+  rumptycloud.com/upstream-commit: ff2cb201564da9009f806d801668988f2e3d8df8

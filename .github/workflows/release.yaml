@@ -1,0 +1,91 @@
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  # renovate: datasource=github-releases depName=helm/helm
+  HELM_VERSION: v4.3.3
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Check the tag matches the charts and the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for chart in charts/*/; do
+            grep -qx "version: ${version}" "${chart}Chart.yaml" || { echo "::error::${chart}Chart.yaml version is not ${version}"; exit 1; }
+          done
+          grep -q "^## \[${version}\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no ${version} section"; exit 1; }
+          hack/check-pins.sh
+      - name: Lint the charts
+        run: make helm-lint
+      - name: Resolve and verify the image main published
+        id: image
+        env:
+          IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/ci\.yaml@refs/heads/main$
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY}/kubevirt-csi-driver"
+          digest="$(docker buildx imagetools inspect "${repo}:$(hack/image-tag.sh)" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          cosign verify "${repo}@${digest}" --certificate-identity-regexp "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          docker buildx imagetools create -t "${repo}:${GITHUB_REF_NAME}" "${repo}@${digest}"
+          echo "digest=${digest}" >>"$GITHUB_OUTPUT"
+      - name: Package the charts with the image pinned by digest, push and sign
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          registry="oci://ghcr.io/${GITHUB_REPOSITORY}/charts"
+          helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$REGISTRY_TOKEN"
+          mkdir -p /tmp/charts
+          for chart in charts/*/; do
+            sed -i "/^  driver:/,/digest:/ s|^    digest: \"\"$|    digest: ${DIGEST}|" "${chart}values.yaml"
+            grep -q "digest: ${DIGEST}" "${chart}values.yaml" || { echo "::error::could not pin the digest in ${chart}"; exit 1; }
+            helm package "$chart" -d /tmp/charts
+          done
+          for pkg in /tmp/charts/*.tgz; do
+            out="$(helm push "$pkg" "$registry" 2>&1)"; echo "$out"
+            name="$(basename "$pkg" | sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*\.tgz$//')"
+            chart_digest="$(grep -oE 'sha256:[a-f0-9]{64}' <<<"$out" | head -1)"
+            cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY}/charts/${name}@${chart_digest}"
+          done
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md >/tmp/notes.md
+          echo "" >>/tmp/notes.md
+          echo "Image: ghcr.io/${GITHUB_REPOSITORY}/kubevirt-csi-driver:${GITHUB_REF_NAME}@${DIGEST}" >>/tmp/notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" /tmp/charts/*.tgz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md /tmp/charts/*.tgz
+          fi

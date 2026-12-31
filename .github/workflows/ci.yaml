@@ -1,0 +1,169 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # renovate: datasource=github-releases depName=helm/helm
+  HELM_VERSION: v4.3.3
+  # renovate: datasource=github-releases depName=helm-unittest/helm-unittest
+  HELM_UNITTEST_VERSION: v1.3.0
+  HELM_UNITTEST_SHA256: 086174ce86e866266a70d1144764a8eac7dc04b9825141df09df0900773b040a
+  # renovate: datasource=github-releases depName=yannh/kubeconform
+  KUBECONFORM_VERSION: v0.8.0
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  BUILDER_IMAGE: docker.io/library/golang:1.24.13@sha256:d2d2bc1c84f7e60d7d2438a3836ae7d0c847f4888464e7ec9ba3a1339a1ee804
+  TRIVY_IMAGE: docker.io/aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install tools
+        run: |
+          pip install --user yamllint==1.38.0
+          curl -fsSLo /tmp/kubeconform.tgz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  /tmp/kubeconform.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/kubeconform.tgz -C /usr/local/bin kubeconform
+          base="https://github.com/helm-unittest/helm-unittest/releases/download/${HELM_UNITTEST_VERSION}"
+          curl -fsSLo /tmp/unittest.tgz "${base}/helm-unittest-linux-amd64-${HELM_UNITTEST_VERSION#v}.tgz"
+          echo "${HELM_UNITTEST_SHA256}  /tmp/unittest.tgz" | sha256sum -c -
+          plugin_dir="$(helm env HELM_PLUGINS)/helm-unittest"
+          mkdir -p "$plugin_dir"
+          tar -xzf /tmp/unittest.tgz -C "$plugin_dir"
+          helm unittest --help >/dev/null
+      - name: Pins agree
+        run: hack/check-pins.sh
+      - name: Shellcheck
+        run: shellcheck hack/*.sh
+      - name: Lint, schema-check and unit-test the charts
+        run: make check
+
+  patch-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Apply the patches and run the driver's unit tests
+        run: |
+          mkdir /tmp/src
+          hack/patched-source.sh /tmp/src
+          docker run --rm -v /tmp/src:/src -w /src "${BUILDER_IMAGE}" \
+            go test -mod=vendor ./pkg/service/... ./cmd/...
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        run: hack/build-image.sh "rumpty-csi-driver:ci" --build-arg "builder_image=${BUILDER_IMAGE}" --load
+      - name: Scan
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "${TRIVY_IMAGE}" \
+            image --exit-code 1 --severity CRITICAL --ignore-unfixed --scanners vuln rumpty-csi-driver:ci
+      - name: Save for the smoke test
+        run: docker save rumpty-csi-driver:ci -o /tmp/driver.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: driver-image
+          path: /tmp/driver.tar
+          retention-days: 1
+
+  kind-smoke:
+    needs: [lint, image]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          # renovate: datasource=github-releases depName=kubernetes-sigs/kind
+          version: v0.33.0
+          node_image: docker.io/kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          cluster_name: rumpty-csi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: driver-image
+          path: /tmp
+      - name: Load the driver image
+        run: |
+          docker load -i /tmp/driver.tar
+          kind load docker-image rumpty-csi-driver:ci --name rumpty-csi
+      - name: Smoke test
+        run: hack/kind-smoke.sh rumpty-csi-driver:ci
+
+  publish:
+    needs: [lint, patch-tests, image, kind-smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Build, scan and sign by digest, then tag
+        id: publish
+        env:
+          IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/ci\.yaml@refs/heads/main$
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY}/kubevirt-csi-driver"
+          ref="${repo}:$(hack/image-tag.sh)"
+          verify() {
+            cosign verify "$1" --certificate-identity-regexp "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          }
+          if out="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+            digest="$(tr -d '"' <<<"$out")"
+            verify "${repo}@${digest}" || { echo "::error::${ref} exists but is not signed by this workflow"; exit 1; }
+            echo "${ref} already published and signed; not rebuilding." >>"$GITHUB_STEP_SUMMARY"
+            echo "digest=${digest}" >>"$GITHUB_OUTPUT"
+            exit 0
+          elif ! grep -qiE 'not found|manifest unknown' <<<"$out"; then
+            echo "::error::cannot inspect ${ref}: ${out}"; exit 1
+          fi
+          hack/build-image.sh "$repo" --build-arg "builder_image=${BUILDER_IMAGE}" \
+            --output "type=image,name=${repo},push-by-digest=true,name-canonical=true,push=true" \
+            --sbom=true --provenance=mode=max --metadata-file /tmp/meta.json
+          digest="$(jq -r '."containerimage.digest"' /tmp/meta.json)"
+          docker run --rm -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" "${TRIVY_IMAGE}" \
+            image --exit-code 1 --severity CRITICAL --ignore-unfixed --scanners vuln "${repo}@${digest}"
+          cosign sign --yes "${repo}@${digest}"
+          verify "${repo}@${digest}"
+          docker buildx imagetools create -t "$ref" "${repo}@${digest}"
+          echo "digest=${digest}" >>"$GITHUB_OUTPUT"
+          echo "Published and signed ${ref} (${digest})." >>"$GITHUB_STEP_SUMMARY"

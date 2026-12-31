@@ -1,0 +1,144 @@
+From bf7a18b2cd39fefe12202f64aff69ef34a247eca Mon Sep 17 00:00:00 2001
+From: olamilekan000 <odukoyaonline@gmail.com>
+Date: Thu, 31 Dec 2026 09:42:53 +0100
+Subject: [PATCH 2/3] node: wait for the device to grow before resizing the
+ filesystem
+
+With online disk expansion the hypervisor can grow the guest's disk a few
+seconds after kubelet calls NodeExpandVolume. resize2fs then sees the old
+size, reports success, and kubelet marks the resize done, so the
+filesystem never grows. When a required size is given, return Unavailable
+until the block device has reached 85% of it, so kubelet retries. The
+margin covers the filesystem overhead an infra cluster keeps for a
+Filesystem-mode disk image; growth by less than that is resized at once,
+as before.
+
+Signed-off-by: olamilekan000 <odukoyaonline@gmail.com>
+---
+ pkg/service/node.go      | 38 ++++++++++++++++++++++++++++++++++++++
+ pkg/service/node_test.go | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+
+diff --git a/pkg/service/node.go b/pkg/service/node.go
+index d0885b75..f05dec90 100644
+--- a/pkg/service/node.go
++++ b/pkg/service/node.go
+@@ -9,6 +9,7 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 
+ 	"google.golang.org/grpc/codes"
+@@ -42,6 +43,7 @@ type NodeService struct {
+ 	resizer          ResizerInterface
+ 	devicePathGetter DevicePathGetter
+ 	dirMaker         dirMaker
++	deviceSizeGetter func(devicePath string) (int64, error)
+ }
+ 
+ type DeviceLister interface {
+@@ -500,6 +502,17 @@ func (n *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
+ 		return nil, status.Errorf(codes.NotFound, "device path for %s not found", volumePath)
+ 	}
+ 
++	if required := req.GetCapacityRange().GetRequiredBytes(); required > 0 {
++		size, err := n.deviceSize(devicePath)
++		if err != nil {
++			return nil, status.Errorf(codes.Internal, "failed to read the size of %s: %v", devicePath, err)
++		}
++		if size < required/100*minGrownDevicePercent {
++			klog.Infof("device %s of volume %s is %d bytes, waiting for %d before resizing the filesystem", devicePath, volumeID, size, required)
++			return nil, status.Errorf(codes.Unavailable, "device %s has not grown to %d bytes yet (%d)", devicePath, required, size)
++		}
++	}
++
+ 	if err := n.resizeFs(devicePath, volumePath); err != nil {
+ 		return nil, err
+ 	}
+@@ -507,6 +520,31 @@ func (n *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
+ 	return &csi.NodeExpandVolumeResponse{}, nil
+ }
+ 
++const minGrownDevicePercent = 85
++
++func (n *NodeService) deviceSize(devicePath string) (int64, error) {
++	if n.deviceSizeGetter != nil {
++		return n.deviceSizeGetter(devicePath)
++	}
++	return blockDeviceSize(devicePath)
++}
++
++func blockDeviceSize(devicePath string) (int64, error) {
++	resolved, err := filepath.EvalSymlinks(devicePath)
++	if err != nil {
++		return 0, err
++	}
++	raw, err := os.ReadFile(filepath.Join("/sys/class/block", filepath.Base(resolved), "size"))
++	if err != nil {
++		return 0, err
++	}
++	sectors, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
++	if err != nil {
++		return 0, err
++	}
++	return sectors * 512, nil
++}
++
+ // NodeGetInfo returns the node ID
+ func (n *NodeService) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
+ 	// the nodeID is the VM's ID in kubevirt or VMI.spec.domain.firmware.uuid
+diff --git a/pkg/service/node_test.go b/pkg/service/node_test.go
+index 820d0825..55771ee9 100644
+--- a/pkg/service/node_test.go
++++ b/pkg/service/node_test.go
+@@ -11,6 +11,8 @@ import (
+ 	"strings"
+ 
+ 	"github.com/container-storage-interface/spec/lib/go/csi"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
+ 	mount "k8s.io/mount-utils"
+ 
+ 	. "github.com/onsi/ginkgo/v2"
+@@ -370,6 +372,36 @@ var _ = Describe("NodeService", func() {
+ 			Expect(resizer.resizeOccured).To(BeTrue())
+ 		})
+ 
++		DescribeTable("waits for the device to reach the requested size",
++			func(deviceBytes int64, resized bool) {
++				resizer := &successfulResizer{}
++				underTest.resizer = resizer
++				underTest.deviceSizeGetter = func(string) (int64, error) { return deviceBytes, nil }
++				_, err := underTest.NodeExpandVolume(context.TODO(),
++					&csi.NodeExpandVolumeRequest{
++						VolumeId: "pvc-123",
++						VolumeCapability: &csi.VolumeCapability{
++							AccessType: &csi.VolumeCapability_Mount{
++								Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"},
++							},
++						},
++						VolumePath:    "/target/path",
++						CapacityRange: &csi.CapacityRange{RequiredBytes: 2 << 30},
++					},
++				)
++				Expect(resizer.resizeOccured).To(Equal(resized))
++				if resized {
++					Expect(err).ToNot(HaveOccurred())
++				} else {
++					Expect(status.Code(err)).To(Equal(codes.Unavailable))
++				}
++			},
++			Entry("device not grown yet", int64(1<<30), false),
++			Entry("device grown less the infra filesystem overhead", int64(2<<30)/100*92, true),
++			Entry("device grown", int64(2<<30), true),
++			Entry("device larger than requested", int64(3<<30), true),
++		)
++
+ 		It("should not resize block volume", func() {
+ 			resizer := &successfulResizer{}
+ 			underTest.resizer = resizer
+-- 
+2.50.1 (Apple Git-155)
+

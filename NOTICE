@@ -1,0 +1,14 @@
+rumpty-csi
+Copyright 2026 The rumpty-csi Authors
+
+This product packages and builds the KubeVirt CSI driver
+(https://github.com/kubevirt/csi-driver), Copyright The KubeVirt Authors,
+licensed under the Apache License, Version 2.0.
+
+The files in patches/ are modifications of the KubeVirt CSI driver. Each
+patch states what it changes; the patched files remain under the Apache
+License, Version 2.0, and keep their original copyright notices.
+
+The published container image is built from upstream's Dockerfile on a
+CentOS Stream 9 base image and contains its packages under their own
+licenses.

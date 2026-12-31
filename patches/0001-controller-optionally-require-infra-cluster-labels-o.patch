@@ -1,0 +1,424 @@
+From f3163a8769c0ea687f8fa25f5f6c0a218e476f20 Mon Sep 17 00:00:00 2001
+From: olamilekan000 <odukoyaonline@gmail.com>
+Date: Thu, 31 Dec 2026 08:28:52 +0100
+Subject: [PATCH 1/3] controller: optionally require infra cluster labels on
+ the target VM
+
+ControllerPublishVolume and ControllerUnpublishVolume take the VM name from
+the tenant-controlled node ID and never check that the VM belongs to the
+tenant cluster. Unpublish does not check the DataVolume's labels either.
+When several tenant clusters, or other VMs, share an infra namespace, a
+tenant cluster admin can point a node at a VM it does not own and hotplug
+or unplug disks on it.
+
+Add --require-vm-labels (default false, so existing deployments are
+unchanged). When set, publish and unpublish refuse with PermissionDenied,
+and log the refusal, unless both the VM and the DataVolume carry every
+--infra-cluster-labels label. When the VM is gone, its VMI's labels are
+checked instead, and an unlabelled VMI that the deleted VM controlled may
+still be detached, so teardown never leaves a hot-plug pod behind. Detach
+proceeds when the DataVolume is already gone if the VM check passes.
+Publish now also returns PermissionDenied, not an internal error, for a
+volume that fails the existing ownership check.
+
+Signed-off-by: olamilekan000 <odukoyaonline@gmail.com>
+---
+ cmd/kubevirt-csi-driver/config.go             |   1 +
+ .../kubevirt-csi-driver.go                    |   2 +
+ pkg/service/controller.go                     |  85 ++++++++++-
+ pkg/service/controller_test.go                | 140 ++++++++++++++++++
+ pkg/service/driver.go                         |   2 +
+ sanity/sanity_suite_test.go                   |   1 +
+ 6 files changed, 228 insertions(+), 3 deletions(-)
+
+diff --git a/cmd/kubevirt-csi-driver/config.go b/cmd/kubevirt-csi-driver/config.go
+index 8e90cadf..7acd9f86 100644
+--- a/cmd/kubevirt-csi-driver/config.go
++++ b/cmd/kubevirt-csi-driver/config.go
+@@ -28,6 +28,7 @@ type config struct {
+ 	runNodeService           bool
+ 	runControllerService     bool
+ 	enableVMIHotplugFallback bool
++	requireVMLabels          bool
+ 	// dvProvisioningCheckTimeout controls how long CreateVolume polls the
+ 	// management-cluster DataVolume for early provisioning failures before
+ 	// returning success optimistically.  See --dv-provisioning-check-timeout.
+diff --git a/cmd/kubevirt-csi-driver/kubevirt-csi-driver.go b/cmd/kubevirt-csi-driver/kubevirt-csi-driver.go
+index 0f96397c..d294d0e5 100644
+--- a/cmd/kubevirt-csi-driver/kubevirt-csi-driver.go
++++ b/cmd/kubevirt-csi-driver/kubevirt-csi-driver.go
+@@ -57,6 +57,7 @@ func parseConfig(args []string) (*config, error) {
+ 	fs.BoolVar(&cfg.runNodeService, "run-node-service", true, "Specifies whether or not to run the node service, the default is true")
+ 	fs.BoolVar(&cfg.runControllerService, "run-controller-service", true, "Specifies whether or not to run the controller service, the default is true")
+ 	fs.BoolVar(&cfg.enableVMIHotplugFallback, "enable-vmi-hotplug-fallback", true, "Specifies whether or not to hot-unplug a volume from a VM-owned VMI when it is not in the VM spec. Requires the KubeVirt HotplugVolumes feature gate; set to false with DeclarativeHotplugVolumes. The default is true")
++	fs.BoolVar(&cfg.requireVMLabels, "require-vm-labels", false, "Refuse to attach or detach a volume unless the target infra VM and the DataVolume both carry every --infra-cluster-labels label. Use when several tenant clusters or other VMs share the infra namespace. The default is false")
+ 	fs.DurationVar(&cfg.dvProvisioningCheckTimeout, "dv-provisioning-check-timeout", 30*time.Second, "How long CreateVolume waits to detect a definitive provisioning failure (e.g. quota exceeded) on the management cluster before returning success optimistically. Must be less than the external-provisioner --timeout value.")
+ 
+ 	if err := fs.Parse(args); err != nil {
+@@ -136,6 +137,7 @@ func configureControllerService(cfg *config, driver *service.KubevirtCSIDriver)
+ 			storageClassEnforcement,
+ 			cfg.enableVMIHotplugFallback,
+ 			cfg.dvProvisioningCheckTimeout,
++			cfg.requireVMLabels,
+ 		).
+ 		WithIdentityService(
+ 			identityClientset,
+diff --git a/pkg/service/controller.go b/pkg/service/controller.go
+index 9f2034b8..1b5b9830 100644
+--- a/pkg/service/controller.go
++++ b/pkg/service/controller.go
+@@ -2,6 +2,7 @@ package service
+ 
+ import (
+ 	"context"
++	goerrors "errors"
+ 	"fmt"
+ 	"strconv"
+ 	"time"
+@@ -51,6 +52,7 @@ type ControllerService struct {
+ 	infraClusterLabels      map[string]string
+ 	storageClassEnforcement util.StorageClassEnforcement
+ 	vmiHotplugFallback      bool
++	requireVMLabels         bool
+ 	// dvProvisioningCheckTimeout overrides defaultDVProvisioningCheckTimeout
+ 	// when set to a positive value via --dv-provisioning-check-timeout at
+ 	// startup.  A zero value (the default) falls back to
+@@ -94,6 +96,7 @@ func NewControllerService(
+ 	storageClassEnforcement util.StorageClassEnforcement,
+ 	vmiHotplugFallback bool,
+ 	dvProvisioningCheckTimeout time.Duration,
++	requireVMLabels bool,
+ ) *ControllerService {
+ 	return &ControllerService{
+ 		virtClient:                 virtClient,
+@@ -102,6 +105,73 @@ func NewControllerService(
+ 		storageClassEnforcement:    storageClassEnforcement,
+ 		vmiHotplugFallback:         vmiHotplugFallback,
+ 		dvProvisioningCheckTimeout: dvProvisioningCheckTimeout,
++		requireVMLabels:            requireVMLabels,
++	}
++}
++
++func (c *ControllerService) verifyVMOwnership(ctx context.Context, vmName string, allowOrphanedVMI bool) error {
++	if !c.requireVMLabels {
++		return nil
++	}
++	var vmLabels map[string]string
++	vm, err := c.virtClient.GetWorkloadManagingVirtualMachine(ctx, c.infraClusterNamespace, vmName)
++	switch {
++	case err == nil:
++		vmLabels = vm.GetLabels()
++	case errors.IsNotFound(err):
++		vmi, vmiErr := c.virtClient.GetVirtualMachine(ctx, c.infraClusterNamespace, vmName)
++		if errors.IsNotFound(vmiErr) {
++			return status.Errorf(codes.NotFound, "vm %s not found", vmName)
++		} else if vmiErr != nil {
++			return vmiErr
++		}
++		if allowOrphanedVMI && !containsAll(vmi.GetLabels(), c.infraClusterLabels) && isControlledByVM(vmi.GetOwnerReferences(), vmName) {
++			klog.Infof("VM %s/%s is gone; allowing detach from its orphaned VMI", c.infraClusterNamespace, vmName)
++			return nil
++		}
++		vmLabels = vmi.GetLabels()
++	default:
++		return err
++	}
++	for k, v := range c.infraClusterLabels {
++		if vmLabels[k] != v {
++			klog.Warningf("refusing volume operation on VM %s/%s: it does not carry infra cluster label %s=%s", c.infraClusterNamespace, vmName, k, v)
++			return status.Errorf(codes.PermissionDenied, "vm %s does not belong to this cluster", vmName)
++		}
++	}
++	return nil
++}
++
++func containsAll(have, want map[string]string) bool {
++	for k, v := range want {
++		if have[k] != v {
++			return false
++		}
++	}
++	return true
++}
++
++func isControlledByVM(refs []v1.OwnerReference, vmName string) bool {
++	for _, ref := range refs {
++		if ref.Controller != nil && *ref.Controller && ref.Kind == "VirtualMachine" && ref.Name == vmName {
++			return true
++		}
++	}
++	return false
++}
++
++func (c *ControllerService) verifyVolumeOwnership(ctx context.Context, dvName string) error {
++	_, err := c.virtClient.GetDataVolume(ctx, c.infraClusterNamespace, dvName)
++	switch {
++	case err == nil:
++		return nil
++	case goerrors.Is(err, client.ErrInvalidVolume):
++		klog.Warningf("refusing volume operation on DataVolume %s/%s: it does not belong to this cluster", c.infraClusterNamespace, dvName)
++		return status.Errorf(codes.PermissionDenied, "volume %s does not belong to this cluster", dvName)
++	case errors.IsNotFound(err):
++		return status.Errorf(codes.NotFound, "volume %s not found", dvName)
++	default:
++		return err
+ 	}
+ }
+ 
+@@ -449,9 +519,10 @@ func (c *ControllerService) ControllerPublishVolume(
+ 		}
+ 	}
+ 
+-	if _, err := c.virtClient.GetDataVolume(ctx, c.infraClusterNamespace, dvName); errors.IsNotFound(err) {
+-		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.GetVolumeId())
+-	} else if err != nil {
++	if err := c.verifyVolumeOwnership(ctx, dvName); err != nil {
++		return nil, err
++	}
++	if err := c.verifyVMOwnership(ctx, vmName, false); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -603,6 +674,14 @@ func (c *ControllerService) ControllerUnpublishVolume(ctx context.Context, req *
+ 		klog.V(3).Infof("Volume %s already detached from VM/VMI %s – skipping hot-unplug", dvName, vmName)
+ 		return &csi.ControllerUnpublishVolumeResponse{}, nil
+ 	}
++	if c.requireVMLabels {
++		if err := c.verifyVolumeOwnership(ctx, dvName); err != nil && status.Code(err) != codes.NotFound {
++			return nil, err
++		}
++		if err := c.verifyVMOwnership(ctx, vmName, true); err != nil {
++			return nil, err
++		}
++	}
+ 
+ 	if err := wait.ExponentialBackoff(wait.Backoff{
+ 		Duration: time.Second,
+diff --git a/pkg/service/controller_test.go b/pkg/service/controller_test.go
+index 8116dc7c..979389d5 100644
+--- a/pkg/service/controller_test.go
++++ b/pkg/service/controller_test.go
+@@ -523,6 +523,131 @@ var _ = Describe("PublishUnPublish", func() {
+ 		Expect(capturingClient.hotunplugForVMIOccured).To(BeTrue(), "RemoveVolumeFromVMI must be invoked when VM is gone but VMI still has the hot-plug")
+ 	})
+ 
++	Context("with --require-vm-labels", func() {
++		hotplugged := []kubevirtv1.Volume{{
++			Name: testVolumeName,
++			VolumeSource: kubevirtv1.VolumeSource{
++				DataVolume: &kubevirtv1.DataVolumeSource{Name: testVolumeName, Hotpluggable: true},
++			},
++		}}
++		addDV := func(labels map[string]string) {
++			client.datavolumes = map[string]*cdiv1.DataVolume{
++				getKey(testInfraNamespace, testVolumeName): {
++					ObjectMeta: metav1.ObjectMeta{Name: testVolumeName, Namespace: testInfraNamespace, Labels: labels},
++				},
++			}
++		}
++		otherCluster := map[string]string{"infra-label-name": "another-cluster"}
++
++		BeforeEach(func() {
++			controller.requireVMLabels = true
++			client.checkDVLabels = true
++		})
++
++		It("publishes when the VM and the volume both belong to the cluster", func() {
++			client.vmLabels = testInfraLabels
++			addDV(testInfraLabels)
++			_, err := controller.ControllerPublishVolume(context.TODO(), getPublishVolumeRequest())
++			Expect(err).ToNot(HaveOccurred())
++			Expect(client.addVolumeCalled).To(BeTrue())
++		})
++
++		DescribeTable("refuses to publish",
++			func(vmLabels, dvLabels map[string]string) {
++				client.vmLabels = vmLabels
++				addDV(dvLabels)
++				_, err := controller.ControllerPublishVolume(context.TODO(), getPublishVolumeRequest())
++				Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
++				Expect(client.addVolumeCalled).To(BeFalse())
++			},
++			Entry("to an unlabelled VM", nil, testInfraLabels),
++			Entry("to another cluster's VM", otherCluster, testInfraLabels),
++			Entry("another cluster's volume", testInfraLabels, otherCluster),
++			Entry("an unlabelled volume", testInfraLabels, nil),
++		)
++
++		It("unpublishes when the VM and the volume both belong to the cluster", func() {
++			client.vmLabels = testInfraLabels
++			client.vmVolumes = hotplugged
++			addDV(testInfraLabels)
++			_, err := controller.ControllerUnpublishVolume(context.TODO(), getUnpublishVolumeRequest())
++			Expect(err).ToNot(HaveOccurred())
++			Expect(client.removeVolumeCalled).To(BeTrue())
++		})
++
++		DescribeTable("refuses to unpublish",
++			func(vmLabels, dvLabels map[string]string, dvExists bool) {
++				client.vmLabels = vmLabels
++				client.vmVolumes = hotplugged
++				if dvExists {
++					addDV(dvLabels)
++				}
++				_, err := controller.ControllerUnpublishVolume(context.TODO(), getUnpublishVolumeRequest())
++				Expect(err).To(HaveOccurred())
++				Expect(client.removeVolumeCalled).To(BeFalse())
++			},
++			Entry("from an unlabelled VM", nil, testInfraLabels, true),
++			Entry("from another cluster's VM", otherCluster, testInfraLabels, true),
++			Entry("another cluster's volume", testInfraLabels, otherCluster, true),
++			Entry("an unlabelled volume", testInfraLabels, nil, true),
++		)
++
++		DescribeTable("when the VM is gone",
++			func(vmiLabels map[string]string, owned, allowed bool) {
++				capturingClient := &vmiUnplugCapturingClient{ControllerClientMock: client}
++				if owned {
++					capturingClient.vmiOwnerReferences = testVMIOwnerReferences()
++				}
++				controller.virtClient = capturingClient
++				capturingClient.ShouldReturnVMNotFound = true
++				capturingClient.vmLabels = vmiLabels
++				capturingClient.virtualMachineStatus.VolumeStatus = []kubevirtv1.VolumeStatus{{
++					Name:          testVolumeName,
++					HotplugVolume: &kubevirtv1.HotplugVolumeStatus{},
++				}}
++				addDV(testInfraLabels)
++				_, err := controller.ControllerUnpublishVolume(context.TODO(), getUnpublishVolumeRequest())
++				if allowed {
++					Expect(err).ToNot(HaveOccurred())
++					Expect(capturingClient.hotunplugForVMIOccured).To(BeTrue())
++				} else {
++					Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
++					Expect(capturingClient.hotunplugForVMIOccured).To(BeFalse())
++				}
++			},
++			Entry("unplugs from an unlabelled VMI the deleted VM owned", nil, true, true),
++			Entry("refuses an unlabelled VMI no VM owned", nil, false, false),
++			Entry("refuses an unowned VMI with another cluster's label", otherCluster, false, false),
++		)
++
++		It("unpublishes when the DataVolume is gone but the VM belongs to the cluster", func() {
++			client.vmLabels = testInfraLabels
++			client.vmVolumes = hotplugged
++			_, err := controller.ControllerUnpublishVolume(context.TODO(), getUnpublishVolumeRequest())
++			Expect(err).ToNot(HaveOccurred())
++			Expect(client.removeVolumeCalled).To(BeTrue())
++		})
++
++		It("falls back to the VMI's labels when the VM is gone", func() {
++			capturingClient := &vmiUnplugCapturingClient{
++				ControllerClientMock: client,
++				vmiOwnerReferences:   testVMIOwnerReferences(),
++			}
++			controller.virtClient = capturingClient
++			capturingClient.ShouldReturnVMNotFound = true
++			capturingClient.vmLabels = testInfraLabels
++			capturingClient.virtualMachineStatus.VolumeStatus = []kubevirtv1.VolumeStatus{{
++				Name:          testVolumeName,
++				HotplugVolume: &kubevirtv1.HotplugVolumeStatus{},
++			}}
++			addDV(testInfraLabels)
++			_, err := controller.ControllerUnpublishVolume(context.TODO(), getUnpublishVolumeRequest())
++			Expect(err).ToNot(HaveOccurred())
++			Expect(capturingClient.hotunplugForVMIOccured).To(BeTrue())
++		})
++
++	})
++
+ 	Context("with the VMI hotplug fallback disabled", func() {
+ 		var capturingClient *vmiUnplugCapturingClient
+ 
+@@ -1153,6 +1278,10 @@ type ControllerClientMock struct {
+ 	snapshots            map[string]*snapshotv1.VolumeSnapshot
+ 	datavolumes          map[string]*cdiv1.DataVolume
+ 	expectedVMName       string
++	vmLabels             map[string]string
++	checkDVLabels        bool
++	addVolumeCalled      bool
++	removeVolumeCalled   bool
+ }
+ 
+ func (c *ControllerClientMock) Ping(ctx context.Context) error {
+@@ -1209,6 +1338,7 @@ func (c *ControllerClientMock) GetVirtualMachine(_ context.Context, namespace, n
+ 		ObjectMeta: metav1.ObjectMeta{
+ 			Name:      name,
+ 			Namespace: namespace,
++			Labels:    c.vmLabels,
+ 		},
+ 		Spec:   kubevirtv1.VirtualMachineInstanceSpec{},
+ 		Status: c.virtualMachineStatus,
+@@ -1227,6 +1357,7 @@ func (c *ControllerClientMock) GetWorkloadManagingVirtualMachine(_ context.Conte
+ 		ObjectMeta: metav1.ObjectMeta{
+ 			Name:      name,
+ 			Namespace: namespace,
++			Labels:    c.vmLabels,
+ 		},
+ 		Spec: kubevirtv1.VirtualMachineSpec{
+ 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+@@ -1288,6 +1419,13 @@ func (c *ControllerClientMock) GetDataVolume(_ context.Context, namespace string
+ 	if !ok {
+ 		return nil, k8serrors.NewNotFound(cdiv1.Resource("DataVolume"), name)
+ 	}
++	if c.checkDVLabels {
++		for k, v := range testInfraLabels {
++			if dv.Labels[k] != v {
++				return nil, client.ErrInvalidVolume
++			}
++		}
++	}
+ 	return dv, nil
+ }
+ func (c *ControllerClientMock) GetPersistentVolumeClaim(_ context.Context, namespace string, claimName string) (*corev1.PersistentVolumeClaim, error) {
+@@ -1304,6 +1442,7 @@ func (c *ControllerClientMock) GetVMI(ctx context.Context, namespace string, nam
+ 	return nil, errors.New("Not implemented")
+ }
+ func (c *ControllerClientMock) AddVolumeToVM(_ context.Context, namespace string, vmName string, addVolumeOptions *kubevirtv1.AddVolumeOptions) error {
++	c.addVolumeCalled = true
+ 	if c.FailAddVolumeToVM {
+ 		return errors.New("AddVolumeToVM failed")
+ 	}
+@@ -1324,6 +1463,7 @@ func (c *ControllerClientMock) AddVolumeToVM(_ context.Context, namespace string
+ 	return nil
+ }
+ func (c *ControllerClientMock) RemoveVolumeFromVM(_ context.Context, namespace string, vmName string, removeVolumeOptions *kubevirtv1.RemoveVolumeOptions) error {
++	c.removeVolumeCalled = true
+ 	if c.FailRemoveVolumeFromVM {
+ 		return errors.New("RemoveVolumeFromVM failed")
+ 	}
+diff --git a/pkg/service/driver.go b/pkg/service/driver.go
+index 93bbf9d2..b6708224 100644
+--- a/pkg/service/driver.go
++++ b/pkg/service/driver.go
+@@ -47,6 +47,7 @@ func (d *KubevirtCSIDriver) WithControllerService(
+ 	storageClassEnforcement util.StorageClassEnforcement,
+ 	vmiHotplugFallback bool,
+ 	dvProvisioningCheckTimeout time.Duration,
++	requireVMLabels bool,
+ ) *KubevirtCSIDriver {
+ 	d.ControllerService = NewControllerService(
+ 		virtClient,
+@@ -55,6 +56,7 @@ func (d *KubevirtCSIDriver) WithControllerService(
+ 		storageClassEnforcement,
+ 		vmiHotplugFallback,
+ 		dvProvisioningCheckTimeout,
++		requireVMLabels,
+ 	)
+ 	return d
+ }
+diff --git a/sanity/sanity_suite_test.go b/sanity/sanity_suite_test.go
+index d7a5cac8..c0dca635 100644
+--- a/sanity/sanity_suite_test.go
++++ b/sanity/sanity_suite_test.go
+@@ -70,6 +70,7 @@ var _ = ginkgo.BeforeSuite(func() {
+ 			storagClassEnforcement,
+ 			true,
+ 			0, // use defaultDVProvisioningCheckTimeout
++			false,
+ 		).
+ 		WithNodeService(
+ 			getKey(infraClusterNamespace, nodeID),
+-- 
+2.50.1 (Apple Git-155)
+

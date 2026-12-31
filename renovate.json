@@ -1,0 +1,104 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommitsDisabled",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "7 days",
+  "packageRules": [
+    {
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "registry.k8s.io/sig-storage/**"
+      ],
+      "groupName": "csi sidecars",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "matchDepNames": [
+        "kubevirt/csi-driver"
+      ],
+      "groupName": "upstream csi-driver",
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "Read the upstream log since the last pin and rebuild before merging."
+      ]
+    },
+    {
+      "matchDatasources": [
+        "git-refs"
+      ],
+      "minimumReleaseAge": null
+    },
+    {
+      "matchDepNames": [
+        "kubernetes-sigs/kind",
+        "docker.io/kindest/node"
+      ],
+      "groupName": "kind"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images in chart values pinned as repository, tag and digest",
+      "managerFilePatterns": [
+        "/^charts/[^/]+/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "repository: (?<depName>\\S+)\\n\\s+tag: (?<currentValue>v\\S+)\\n\\s+digest: (?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned upstream commit of kubevirt/csi-driver",
+      "managerFilePatterns": [
+        "/^hack/upstream-commit$/",
+        "/^charts/[^/]+/Chart\\.yaml$/",
+        "/^charts/[^/]+/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "^(?<currentDigest>[0-9a-f]{40})\\s*$",
+        "appVersion: \"?(?<currentDigest>[0-9a-f]{40})\"?",
+        "rumptycloud\\.com/upstream-commit: \"?(?<currentDigest>[0-9a-f]{40})\"?",
+        "tag: \"?(?<currentDigest>[0-9a-f]{40})\"?"
+      ],
+      "depNameTemplate": "kubevirt/csi-driver",
+      "packageNameTemplate": "https://github.com/kubevirt/csi-driver",
+      "currentValueTemplate": "main",
+      "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned images and tools in workflows",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?<depName>docker\\.io/[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Tool versions marked with a renovate comment",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s+\\S+: (?<currentValue>\\S+)"
+      ]
+    }
+  ]
+}

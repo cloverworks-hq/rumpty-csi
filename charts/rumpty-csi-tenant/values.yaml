@@ -1,0 +1,57 @@
+# Render with --namespace matching namespace.name. The chart creates the
+# namespace itself (with the Pod Security label the node plugin needs), so
+# do not pass --create-namespace.
+namespace:
+  create: true
+
+# Identity the infrastructure-side controller uses in this cluster: the
+# user in the client certificate the provisioner issues.
+controllerIdentity:
+  kind: User
+  name: rumpty:csi-controller
+  # Only for kind ServiceAccount.
+  namespace: ""
+
+storageClass:
+  name: rumpty-ssd
+  default: true
+  # Required: the infrastructure StorageClass volumes are created on, for
+  # example <infra-storage-class>. It must be on the controller's allow list.
+  infraStorageClassName: ""
+  bus: scsi
+  reclaimPolicy: Delete
+  volumeBindingMode: WaitForFirstConsumer
+  allowVolumeExpansion: true
+
+image:
+  driver:
+    repository: ghcr.io/cloverworks-hq/rumpty-csi/kubevirt-csi-driver
+    tag: ff2cb201564da9009f806d801668988f2e3d8df8-p0004ab97c21a
+    digest: ""
+  registrar:
+    repository: registry.k8s.io/sig-storage/csi-node-driver-registrar
+    tag: v2.15.0
+    digest: sha256:11f199f6bec47403b03cb49c79a41f445884b213b382582a60710b8c6fdc316a
+  livenessProbe:
+    repository: registry.k8s.io/sig-storage/livenessprobe
+    tag: v2.17.0
+    digest: sha256:9b75b9ade162136291d5e8f13a1dfc3dec71ee61419b1bfc112e0796ff8a6aa9
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+logLevel: 3
+
+node:
+  kubeletDir: /var/lib/kubelet
+  priorityClassName: system-node-critical
+  tolerations:
+    - operator: Exists
+  nodeSelector: {}
+  resources:
+    driver:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 128Mi}
+    sidecar:
+      requests: {cpu: 5m, memory: 16Mi}
+      limits: {memory: 64Mi}

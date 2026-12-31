@@ -1,0 +1,152 @@
+suite: tenant chart
+release:
+  name: rumpty-csi
+  namespace: rumpty-csi
+set:
+  storageClass:
+    infraStorageClassName: infra-example-class
+tests:
+  - it: makes rumpty-ssd the default, expandable, WaitForFirstConsumer class on the infra class
+    template: templates/storageclass.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: rumpty-ssd
+      - equal:
+          path: metadata.annotations["storageclass.kubernetes.io/is-default-class"]
+          value: "true"
+      - equal:
+          path: provisioner
+          value: csi.kubevirt.io
+      - equal:
+          path: parameters.infraStorageClassName
+          value: infra-example-class
+      - equal:
+          path: volumeBindingMode
+          value: WaitForFirstConsumer
+      - equal:
+          path: allowVolumeExpansion
+          value: true
+      - equal:
+          path: reclaimPolicy
+          value: Delete
+
+  - it: can render rumpty-ssd as a non-default class
+    template: templates/storageclass.yaml
+    set:
+      storageClass.default: false
+    asserts:
+      - equal:
+          path: metadata.annotations["storageclass.kubernetes.io/is-default-class"]
+          value: "false"
+
+  - it: gives the node plugin read access to nodes and nothing else
+    template: templates/node-rbac.yaml
+    documentIndex: 1
+    asserts:
+      - isKind:
+          of: ClusterRole
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["get"]
+
+  - it: never lets the controller identity read secrets, pods or configmaps
+    template: templates/controller-rbac.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: rules[*].resources
+          content: secrets
+      - notContains:
+          path: rules[*].resources
+          content: pods
+      - notContains:
+          path: rules[*].resources
+          content: configmaps
+      - notContains:
+          path: rules[*].resources
+          content: "*"
+      - notContains:
+          path: rules[*].verbs
+          content: "*"
+
+  - it: binds the controller to the certificate user by default
+    template: templates/controller-rbac.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - apiGroup: rbac.authorization.k8s.io
+              kind: User
+              name: rumpty:csi-controller
+
+  - it: can bind a ServiceAccount instead, but only with a namespace
+    template: templates/controller-rbac.yaml
+    set:
+      controllerIdentity.kind: ServiceAccount
+      controllerIdentity.name: csi
+    asserts:
+      - failedTemplate:
+          errorMessage: controllerIdentity.namespace is required for a ServiceAccount
+
+  - it: rejects an unknown identity kind
+    template: templates/controller-rbac.yaml
+    set:
+      controllerIdentity.kind: Group
+    asserts:
+      - failedTemplate:
+          errorPattern: "controllerIdentity.kind.*(must be one of|value must be)"
+
+  - it: keeps leader-election leases in the release namespace
+    template: templates/controller-rbac.yaml
+    documentIndex: 2
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.namespace
+          value: rumpty-csi
+
+  - it: labels the namespace privileged for the node plugin
+    template: templates/namespace.yaml
+    asserts:
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: privileged
+
+  - it: requires attach so the platform controller hotplugs the disk
+    template: templates/csidriver.yaml
+    asserts:
+      - equal:
+          path: spec.attachRequired
+          value: true
+
+  - it: runs only the driver privileged; sidecars drop everything
+    template: templates/node-daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.privileged
+          value: true
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.capabilities.drop
+          value: [ALL]
+      - equal:
+          path: spec.template.spec.containers[2].securityContext.capabilities.drop
+          value: [ALL]
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem
+          value: true
+
+  - it: has no platform credentials in the tenant cluster
+    template: templates/node-daemonset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --infra-cluster-kubeconfig
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --run-controller-service=false

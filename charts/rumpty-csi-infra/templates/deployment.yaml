@@ -1,0 +1,173 @@
+{{- $tenantKubeconfig := printf "/etc/rumpty-csi/tenant/%s" .Values.tenantKubeconfig.key -}}
+{{- $socket := "/csi/csi.sock" -}}
+{{- $sidecarSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rumpty-csi-infra.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rumpty-csi-infra.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "rumpty-csi-infra.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rumpty-csi-infra.selectorLabels" . | nindent 8 }}
+        rumptycloud.com/resource: csi-controller
+      annotations:
+        rumptycloud.com/tenant-kubeconfig-revision: {{ .Values.tenantKubeconfig.revision | quote }}
+    spec:
+      serviceAccountName: {{ include "rumpty-csi-infra.name" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: csi-driver
+          image: {{ include "rumpty-csi-infra.image" .Values.image.driver }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --endpoint=unix://{{ $socket }}
+            - --run-controller-service=true
+            - --run-node-service=false
+            - --infra-cluster-namespace={{ .Release.Namespace }}
+            - --infra-cluster-labels=csi.rumptycloud.com/cluster-uid={{ include "rumpty-csi-infra.clusterUID" . }}
+            - --volume-prefix={{ required "volumePrefix is required" .Values.volumePrefix }}
+            - --tenant-cluster-kubeconfig={{ $tenantKubeconfig }}
+            - --require-vm-labels=true
+            - --v={{ .Values.logLevel }}
+          env:
+            - name: INFRA_STORAGE_CLASS_ENFORCEMENT
+              value: |
+                {{- include "rumpty-csi-infra.enforcement" . | nindent 16 }}
+          ports:
+            - name: healthz
+              containerPort: 10301
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources.driver | nindent 12 }}
+          securityContext:
+            {{- toYaml $sidecarSecurity | nindent 12 }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            - name: tenant-kubeconfig
+              mountPath: /etc/rumpty-csi/tenant
+              readOnly: true
+            - name: platform-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        {{- range $name, $spec := dict
+              "csi-provisioner" (list .Values.image.provisioner (list "--default-fstype=ext4" "--retry-interval-max=1m" (printf "--volume-name-prefix=%s" .Values.volumePrefix)))
+              "csi-attacher" (list .Values.image.attacher (list "--retry-interval-max=1m"))
+              "csi-resizer" (list .Values.image.resizer (list "--handle-volume-inuse-error=false"))
+        }}
+        - name: {{ $name }}
+          image: {{ include "rumpty-csi-infra.image" (index $spec 0) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - --csi-address={{ $socket }}
+            - --kubeconfig={{ $tenantKubeconfig }}
+            - --timeout=3m
+            - --leader-election
+            - --leader-election-namespace={{ $.Values.tenantNamespace }}
+            - --v={{ $.Values.logLevel }}
+            {{- range index $spec 1 }}
+            - {{ . }}
+            {{- end }}
+          resources:
+            {{- toYaml $.Values.resources.sidecar | nindent 12 }}
+          securityContext:
+            {{- toYaml $sidecarSecurity | nindent 12 }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            - name: tenant-kubeconfig
+              mountPath: /etc/rumpty-csi/tenant
+              readOnly: true
+        {{- end }}
+        - name: liveness-probe
+          image: {{ include "rumpty-csi-infra.image" .Values.image.livenessProbe }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --csi-address={{ $socket }}
+            - --probe-timeout=3s
+            - --health-port=10301
+          resources:
+            {{- toYaml .Values.resources.sidecar | nindent 12 }}
+          securityContext:
+            {{- toYaml $sidecarSecurity | nindent 12 }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+      volumes:
+        - name: socket-dir
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tenant-kubeconfig
+          secret:
+            secretName: {{ include "rumpty-csi-infra.kubeconfigSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.tenantKubeconfig.key }}
+                path: {{ .Values.tenantKubeconfig.key }}
+        - name: platform-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

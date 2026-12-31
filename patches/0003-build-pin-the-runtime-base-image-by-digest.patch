@@ -1,0 +1,29 @@
+From b264cea04b6eb850083d4557ffe002485ece09af Mon Sep 17 00:00:00 2001
+From: olamilekan000 <odukoyaonline@gmail.com>
+Date: Thu, 31 Dec 2026 09:32:27 +0100
+Subject: [PATCH 3/3] build: pin the runtime base image by digest
+
+Local to rumpty-csi, not for upstream: a floating stream9 tag makes two
+builds of the same commit differ.
+
+Signed-off-by: olamilekan000 <odukoyaonline@gmail.com>
+---
+ Dockerfile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Dockerfile b/Dockerfile
+index e139d6eb..9ac33250 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -4,7 +4,7 @@ WORKDIR /src/kubevirt-csi-driver
+ COPY . .
+ RUN make build
+ 
+-FROM quay.io/centos/centos:stream9
++FROM quay.io/centos/centos:stream9@sha256:b33c02027732769fe042ef2c4b9ae7ba3f60bd9c04cc4bc0bae4ab99b25c9da9
+ ARG git_url=https://github.com/kubevirt/csi-driver.git
+ 
+ LABEL maintainers="The KubeVirt Project <kubevirt-dev@googlegroups.com>" \
+-- 
+2.50.1 (Apple Git-155)
+

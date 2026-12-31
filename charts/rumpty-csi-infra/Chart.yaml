@@ -1,0 +1,15 @@
+apiVersion: v2
+name: rumpty-csi-infra
+description: >-
+  Infrastructure-cluster half of the RumptyCloud volume driver: the
+  CSI controller for one tenant cluster, running in the namespace that holds
+  that cluster's VMs, with a namespaced Role.
+type: application
+version: 0.1.0
+appVersion: "ff2cb201564da9009f806d801668988f2e3d8df8"
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/cloverworks-hq/rumpty-csi
+sources:
+  - https://github.com/cloverworks-hq/rumpty-csi
+annotations:
+  rumptycloud.com/upstream-commit: ff2cb201564da9009f806d801668988f2e3d8df8

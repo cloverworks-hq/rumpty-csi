@@ -1,0 +1,204 @@
+suite: infra chart security properties
+templates:
+  - templates/deployment.yaml
+  - templates/role.yaml
+  - templates/serviceaccount.yaml
+  - templates/networkpolicy.yaml
+release:
+  name: csi
+  namespace: infra-example
+set:
+  clusterUID: 01a2c9ab-0000-7000-8000-000000000001
+  platformAPI:
+    cidrs: ["192.0.2.10/32"]
+  allowedInfraStorageClasses: ["infra-example-class"]
+tests:
+  - it: refuses to render without a cluster UID
+    set:
+      clusterUID: ""
+    template: templates/serviceaccount.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: clusterUID is required
+
+  - it: refuses to render the NetworkPolicy without platform API CIDRs
+    set:
+      platformAPI.cidrs: []
+    template: templates/networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: platformAPI.cidrs is required when networkPolicy.enabled is true
+
+  - it: grants only namespaced RBAC in the release namespace
+    template: templates/role.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - isKind:
+          of: RoleBinding
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: infra-example
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["cdi.kubevirt.io"]
+              resources: ["datavolumes"]
+              verbs: ["get", "create", "delete"]
+            - apiGroups: ["kubevirt.io"]
+              resources: ["virtualmachines", "virtualmachineinstances"]
+              verbs: ["get", "list"]
+            - apiGroups: ["subresources.kubevirt.io"]
+              resources:
+                - virtualmachines/addvolume
+                - virtualmachines/removevolume
+                - virtualmachineinstances/removevolume
+              verbs: ["update"]
+            - apiGroups: [""]
+              resources: ["persistentvolumeclaims"]
+              verbs: ["get", "patch"]
+        documentIndex: 0
+
+  - it: names objects after the cluster so two clusters can share a namespace
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: csi-01a2c9ab-0000-7000-8000-000000000001
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: csi-01a2c9ab-0000-7000-8000-000000000001
+
+  - it: scopes the driver to its namespace, cluster label and allow list
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --infra-cluster-namespace=infra-example
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --infra-cluster-labels=csi.rumptycloud.com/cluster-uid=01a2c9ab-0000-7000-8000-000000000001
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --volume-prefix=pvc
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --require-vm-labels=true
+      - contains:
+          path: spec.template.spec.containers[2].args
+          content: --volume-name-prefix=pvc
+      - equal:
+          path: spec.template.spec.containers[0].env[0]
+          value:
+            name: INFRA_STORAGE_CLASS_ENFORCEMENT
+            value: |
+              allowAll: false
+              allowDefault: false
+              allowList:
+                - "infra-example-class"
+
+  - it: gives the platform token to the driver container only
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: platform-token
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 5
+      - notExists:
+          path: spec.template.spec.containers[1].volumeMounts[?(@.name == "platform-token")]
+      - notExists:
+          path: spec.template.spec.containers[2].volumeMounts[?(@.name == "platform-token")]
+      - notExists:
+          path: spec.template.spec.containers[3].volumeMounts[?(@.name == "platform-token")]
+      - notExists:
+          path: spec.template.spec.containers[4].volumeMounts[?(@.name == "platform-token")]
+
+  - it: runs every container non-root with a read-only root filesystem and no capabilities
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 5
+      - equal:
+          path: spec.template.spec.containers[*].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[*].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[*].securityContext.capabilities.drop
+          value: [ALL]
+
+  - it: uses leader election in the tenant namespace for every sidecar
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --leader-election-namespace=rumpty-csi
+      - contains:
+          path: spec.template.spec.containers[2].args
+          content: --leader-election-namespace=rumpty-csi
+      - contains:
+          path: spec.template.spec.containers[3].args
+          content: --leader-election-namespace=rumpty-csi
+
+  - it: pins images by digest when one is set
+    set:
+      image.driver.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    template: templates/deployment.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[*].image
+          pattern: "@sha256:[0-9a-f]{64}$"
+
+  - it: gives each cluster its own kubeconfig Secret
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[1].secret.secretName
+          value: csi-01a2c9ab-0000-7000-8000-000000000001-tenant-kubeconfig
+
+  - it: rolls the pods when the kubeconfig revision changes
+    set:
+      tenantKubeconfig.revision: "2"
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["rumptycloud.com/tenant-kubeconfig-revision"]
+          value: "2"
+
+  - it: denies all ingress and allows egress only to the two API servers and DNS
+    template: templates/networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.ingress
+          value: []
+      - lengthEqual:
+          path: spec.egress
+          count: 3
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.cidr
+          value: 192.0.2.10/32
+      - equal:
+          path: spec.egress[1].to[0].podSelector.matchLabels
+          value:
+            rumptycloud.com/cluster-uid: 01a2c9ab-0000-7000-8000-000000000001
+            rumptycloud.com/cluster-role: control-plane
